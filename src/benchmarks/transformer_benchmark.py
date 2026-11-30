@@ -24,9 +24,13 @@ from typing import Any, Callable, Mapping, Sequence, cast
 
 import numpy as np
 import pandas as pd
-import psutil
 import sklearn
 from sklearn.decomposition import PCA, TruncatedSVD
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover - optional in minimal CI environments
+    psutil = None  # type: ignore[assignment]
 
 from src.benchmarks.inference_safe_benchmark import _split_population
 from src.data.ingest_multisource import BILATERAL_ALPHA
@@ -288,6 +292,19 @@ def compute_retrieval_alignment(
     }
 
 
+def _get_process_rss_mb() -> float:
+    """Return current process resident set size in MiB, falling back if psutil is absent."""
+    if psutil is not None:
+        return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as fh:
+            rss_pages = int(fh.read().split()[1])
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        return (rss_pages * page_size) / (1024 * 1024)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0.0
+
+
 def profile_encoder_latency_memory(
     name: str,
     load_fn: Callable[[], Callable[[str], np.ndarray]],
@@ -297,15 +314,14 @@ def profile_encoder_latency_memory(
     iterations: int = DEFAULT_LATENCY_DOCS,
 ) -> LatencyMemoryProfile:
     """Measure cold-start time, single-doc latency percentiles, tracemalloc, and RSS."""
-    proc = psutil.Process(os.getpid())
     gc.collect()
-    rss_before = proc.memory_info().rss / (1024 * 1024)
+    rss_before = _get_process_rss_mb()
 
     tracemalloc.start()
     t0 = time.perf_counter()
     encode_single = load_fn()
     cold_start_ms = (time.perf_counter() - t0) * 1000.0
-    rss_after_load = proc.memory_info().rss / (1024 * 1024)
+    rss_after_load = _get_process_rss_mb()
 
     sample_texts = [str(t) for t in texts]
     if not sample_texts:
@@ -323,7 +339,7 @@ def profile_encoder_latency_memory(
 
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    rss_after_infer = proc.memory_info().rss / (1024 * 1024)
+    rss_after_infer = _get_process_rss_mb()
 
     arr = np.asarray(latencies_ms, dtype=float)
     mean_ms = float(np.mean(arr))
