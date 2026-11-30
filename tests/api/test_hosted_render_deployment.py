@@ -217,6 +217,21 @@ class HostedRenderDeploymentTests(unittest.TestCase):
                 )
                 self.assertEqual(resp_user.status_code, 200, resp_user.text)
 
+    def test_hosted_fails_closed_on_firebase_project_mismatch(self) -> None:
+        fake_app = type("FakeFirebaseApp", (), {"project_id": "wrong-project"})()
+        with patch.dict(os.environ, {"FIREBASE_PROJECT_ID": "expected-project"}), \
+                patch("firebase_admin.get_app", return_value=fake_app):
+            with self.assertRaisesRegex(ValueError, "FIREBASE_PROJECT_ID"):
+                create_hosted_app()
+
+    def test_hosted_fails_closed_when_firestore_init_fails(self) -> None:
+        fake_app = type("FakeFirebaseApp", (), {"project_id": "expected-project"})()
+        with patch.dict(os.environ, {"FIREBASE_PROJECT_ID": "expected-project"}), \
+                patch("firebase_admin.get_app", return_value=fake_app), \
+                patch("src.api.hosted.FirestoreRepository", side_effect=RuntimeError("no credentials")):
+            with self.assertRaisesRegex(RuntimeError, "no credentials"):
+                create_hosted_app()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,32 +96,27 @@ def create_hosted_app(
 
     if repository is None:
         if firebase_project:
+            import firebase_admin
+            from firebase_admin import auth
+
             try:
-                import firebase_admin
-                from firebase_admin import auth
-
-                try:
-                    firebase_app = firebase_admin.get_app()
-                except ValueError:
-                    firebase_app = firebase_admin.initialize_app(
-                        options={"projectId": firebase_project}
-                    )
-
-                database_id = configured_firestore_database_id()
-                firestore_repo = FirestoreRepository(database_id=database_id)
-                repository = firestore_repo
-                if token_verifier is None:
-                    token_verifier = lambda token: auth.verify_id_token(token, app=firebase_app)
-                if readiness_probe is None:
-                    readiness_probe = firestore_repo.probe_readiness
-                firestore_enabled = True
-                logger.info("Hosted service connected to Firestore (project=%s, db=%s)", firebase_project, database_id)
-            except Exception as exc:
-                logger.warning(
-                    "Firestore initialization failed (%s); falling back to in-memory repository",
-                    exc,
+                firebase_app = firebase_admin.get_app()
+            except ValueError:
+                firebase_app = firebase_admin.initialize_app(
+                    options={"projectId": firebase_project}
                 )
-                repository = InMemoryRepository()
+            if firebase_app.project_id != firebase_project:
+                raise ValueError("Firebase Admin project does not match FIREBASE_PROJECT_ID")
+
+            database_id = configured_firestore_database_id()
+            firestore_repo = FirestoreRepository(database_id=database_id)
+            repository = firestore_repo
+            if token_verifier is None:
+                token_verifier = lambda token: auth.verify_id_token(token, app=firebase_app)
+            if readiness_probe is None:
+                readiness_probe = firestore_repo.probe_readiness
+            firestore_enabled = True
+            logger.info("Hosted service connected to Firestore (project=%s, db=%s)", firebase_project, database_id)
         else:
             repository = InMemoryRepository()
             logger.info("Hosted service initialized with InMemoryRepository")

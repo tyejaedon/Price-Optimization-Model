@@ -27,6 +27,21 @@ HEADERS = {"Authorization": "Bearer private-id-token"}
 QUOTE = {"base_predicted_rate": 200.0, "mpesa_tariff_surcharge": 20.0, "final_quoted_rate": 220.0}
 
 
+class FakeAlreadyExists(Exception):
+    pass
+
+
+FakeAlreadyExists.__name__ = "AlreadyExists"
+
+
+class FakeTransaction:
+    def set(self, document, payload, merge=False):
+        document.set(payload, merge=merge)
+
+    def delete(self, document):
+        document.delete()
+
+
 class FakeDocument:
     def __init__(self, collection, document_id):
         self.collection = collection
@@ -34,10 +49,10 @@ class FakeDocument:
 
     def create(self, payload):
         if self.id in self.collection.documents:
-            raise RepositoryError("document already exists")
+            raise FakeAlreadyExists("document already exists")
         self.collection.documents[self.id] = deepcopy(payload)
 
-    def get(self):
+    def get(self, transaction=None):
         record = self.collection.documents.get(self.id)
         return SimpleNamespace(exists=record is not None, id=self.id,
                                to_dict=lambda: deepcopy(record))
@@ -46,22 +61,47 @@ class FakeDocument:
         previous = self.collection.documents.get(self.id, {}) if merge else {}
         self.collection.documents[self.id] = {**deepcopy(previous), **deepcopy(payload)}
 
+    def delete(self):
+        self.collection.documents.pop(self.id, None)
+
 
 class FakeQuery:
-    def __init__(self, collection, filters):
+    def __init__(self, collection, filters=(), order_field=None, order_direction="ASCENDING", limit_count=None):
         self.collection = collection
-        self.filters = filters
-        self.limit_count = collection.limit_count
+        self.filters = list(filters)
+        self.order_field = order_field
+        self.order_direction = order_direction
+        self.limit_count = collection.limit_count if limit_count is None else limit_count
 
     def where(self, field, op, value):
-        return FakeQuery(self.collection, list(self.filters) + [(field, op, value)])
+        return FakeQuery(
+            self.collection,
+            self.filters + [(field, op, value)],
+            order_field=self.order_field,
+            order_direction=self.order_direction,
+            limit_count=self.limit_count,
+        )
+
+    def order_by(self, field, direction="ASCENDING"):
+        return FakeQuery(
+            self.collection,
+            self.filters,
+            order_field=field,
+            order_direction=direction,
+            limit_count=self.limit_count,
+        )
 
     def limit(self, count):
-        self.limit_count = count
-        return self
+        return FakeQuery(
+            self.collection,
+            self.filters,
+            order_field=self.order_field,
+            order_direction=self.order_direction,
+            limit_count=count,
+        )
 
-    def stream(self):
-        docs = []
+    def stream(self, transaction=None):
+        items = []
         for key, record in self.collection.documents.items():
             match = True
             for field, op, value in self.filters:
@@ -69,8 +109,14 @@ class FakeQuery:
                     match = False
                     break
             if match:
-                docs.append(SimpleNamespace(id=key, to_dict=lambda r=record: deepcopy(r)))
-        return docs[:self.limit_count]
+                items.append((key, record))
+        if self.order_field is not None:
+            reverse = str(self.order_direction).upper() == "DESCENDING"
+            items.sort(key=lambda item: item[1].get(self.order_field, ""), reverse=reverse)
+        return [
+            SimpleNamespace(id=key, to_dict=lambda r=record: deepcopy(r))
+            for key, record in items[:self.limit_count]
+        ]
 
 
 class FakeCollection:
@@ -82,13 +128,15 @@ class FakeCollection:
         return FakeDocument(self, document_id)
 
     def limit(self, count):
-        self.limit_count = count
-        return self
+        return FakeQuery(self, limit_count=count)
+
+    def order_by(self, field, direction="ASCENDING"):
+        return FakeQuery(self, order_field=field, order_direction=direction)
 
     def where(self, field, op, value):
         return FakeQuery(self, [(field, op, value)])
 
-    def stream(self):
+    def stream(self, transaction=None):
         return [SimpleNamespace(id=key, to_dict=lambda record=value: deepcopy(record))
                 for key, value in list(self.documents.items())[:self.limit_count]]
 
@@ -99,6 +147,9 @@ class FakeFirestoreClient:
 
     def collection(self, name):
         return self.collections.setdefault(name, FakeCollection())
+
+    def transaction(self):
+        return FakeTransaction()
 
 
 class FirestoreLikeMemory(InMemoryRepository):

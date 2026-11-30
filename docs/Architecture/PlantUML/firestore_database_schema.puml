@@ -9,15 +9,17 @@ title Google Cloud Firestore - Pricing Model Database Schema
 
 package "Google Cloud Firestore" {
   entity "mentors" as Mentors {
-    * mentor_id : DocumentID
+    * profile_id : DocumentID
     --
-    + auth_uid : String (Firebase verified owner UID)
+    + auth_uid : String (unique Firebase verified owner UID)
     * full_name : String
     * email : String
-    * country_code : String
+    * country_code : String (ISO-2 uppercase)
     * account_status : String
-    * created_at : Timestamp
-    * last_active_at : Timestamp
+    + cost_of_living_index : Number (optional)
+    + purchasing_power_parity : Number (optional)
+    + raw_description : String (optional, 20-2000 chars)
+    + metadata : Map (optional)
   }
 
   entity "macro_indices" as Macro {
@@ -48,6 +50,8 @@ package "Google Cloud Firestore" {
     * latent_svd_vector : Array<Float> (50 finite floats)
     * verified_rate : Number (KES/hour)
     * is_active : Boolean
+    + market_competitiveness : Number (optional, 0..1)
+    + base_rate_floor : Number (optional, >= 0)
   }
 
   entity "mpesa_tariffs" as Tariffs {
@@ -63,36 +67,50 @@ package "Google Cloud Firestore" {
   entity "historical_transactions" as Transactions {
     * transaction_id : DocumentID
     --
-    * listing_ref : DocumentReference -> service_listings
+    * schema_version : Number
+    + mentor_id : String (optional; set on authenticated quotes)
+    + auth_uid : String (optional; Firebase UID on authenticated quotes)
+    + listing_id : String (optional; root service_listings ID)
+    * selected_industry : String
+    * mentor_country_code : String
     * client_country_code : String
-    * tariff_bracket_ref : DocumentReference -> mpesa_tariffs
-    * bilateral_arbitrage_factor : Number
     * base_predicted_rate : Number
     * mpesa_tariff_surcharge : Number
     * final_quoted_rate : Number
-    * k_neighbors_used : Number
-    * similarity_score : Number
-    * executed_at : Timestamp
+    + tariff_schedule_sha256 : String (optional)
+    * executed_at : String (ISO-8601 UTC)
+  }
+
+  entity "quote_feedback" as Feedback {
+    * feedback_id : DocumentID
+    --
+    * transaction_id : String (historical_transactions document ID)
+    + mentor_id : String (optional)
+    * auth_uid : String (Firebase UID)
+    * outcome : String
+    + actual_rate : Number (optional)
+    + notes : String (optional)
+    * submitted_at : String (ISO-8601 UTC)
   }
 }
 
 Mentors ||..o{ Listings : mentor_id (lookup; not a join)
 Industries ||..o{ Listings : industry_id
-Listings ||..o{ Transactions : listing_ref
-Macro ||..o{ Transactions : client_country_code
-Tariffs ||..o{ Transactions : tariff_bracket_ref
+Listings ||..o{ Transactions : listing_id (flat lookup)
+Mentors ||..o{ Transactions : mentor_id / auth_uid
+Transactions ||..o{ Feedback : transaction_id
 
-note "Listings live at /service_listings/{listing_id}, NOT below mentors. UID authorization uses /mentors/{mentor_id}.auth_uid. No relational joins or secrets." as N1
+note "Listings live at /service_listings/{listing_id}, NOT below mentors. UID authorization uses /mentors/{profile_id}.auth_uid. Direct client access is denied by firestore.rules; all access goes through Firebase Admin SDK." as N1
 N1 .. Transactions
 
 note bottom
-Indexes/read paths used by inference:
-- macro_indices.country_code
-- industry_partitions.industry_id
-- service_listings.industry_id
-- service_listings.listing_id (direct document lookup for offline artifact verification)
-- mpesa_tariffs.transaction_type + amount range
-- historical_transactions.listing_ref + executed_at
+Indexes/read paths used by service:
+- mentors.auth_uid (single-field index; unique enforced transactionally)
+- service_listings.mentor_id (single-field index)
+- service_listings.listing_id (direct document lookup)
+- historical_transactions.executed_at DESC (single-field index)
+- historical_transactions.(auth_uid ASC, executed_at DESC) (composite index in firestore.indexes.json)
+- quote_feedback.submitted_at DESC (single-field index)
 end note
 
 @enduml

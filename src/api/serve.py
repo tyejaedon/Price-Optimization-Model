@@ -888,9 +888,9 @@ def create_app(
         return dependencies.mlops.job_status(job_id)
 
     @app.get("/api/v1/admin/profiles")
-    async def list_profiles(_: ServiceDependencies = Depends(require_admin)) -> Any:
+    async def list_profiles(limit: int = 500, _: ServiceDependencies = Depends(require_admin)) -> Any:
         with resolved_metrics.timer("database.list_profiles"):
-            return dependencies.repository.list_profiles()
+            return dependencies.repository.list_profiles(limit=limit)
 
     @app.put("/api/v1/admin/profiles/{profile_id}", response_model=ProfileDTO)
     async def upsert_profile(profile_id: str, profile: ProfileDTO, _: ServiceDependencies = Depends(require_admin)) -> ProfileDTO:
@@ -902,8 +902,11 @@ def create_app(
 
     @app.delete("/api/v1/admin/profiles/{profile_id}")
     async def delete_profile(profile_id: str, _: ServiceDependencies = Depends(require_admin)) -> Dict[str, Any]:
-        with resolved_metrics.timer("database.delete_profile"):
-            deleted = dependencies.repository.delete_profile(profile_id)
+        try:
+            with resolved_metrics.timer("database.delete_profile"):
+                deleted = dependencies.repository.delete_profile(profile_id)
+        except RepositoryError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"profile_id": profile_id, "deleted": deleted}
 
     @app.get("/api/v1/admin/history")

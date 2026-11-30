@@ -67,8 +67,8 @@ class Repository(ABC):
     """Service/admin contract; not a client-facing authorization or payment API."""
 
     @abstractmethod
-    def list_profiles(self) -> List[Dict[str, Any]]:
-        """List mentor profiles for trusted administration, including private fields."""
+    def list_profiles(self, limit: int = 500) -> List[Dict[str, Any]]:
+        """List mentor profiles for trusted administration, clamped to 1..1000."""
         raise NotImplementedError
 
     @abstractmethod
@@ -173,25 +173,32 @@ class InMemoryRepository(Repository):
         self._transaction_ids: set[str] = set()
         self._transaction_lock = threading.Lock()
         self._feedback: List[Dict[str, Any]] = []
+        self._feedback_ids: set[str] = set()
         self._feedback_lock = threading.Lock()
 
-    def list_profiles(self) -> List[Dict[str, Any]]:
-        """Return detached copies of all locally stored mentor profiles."""
-        return deepcopy(list(self._profiles.values()))
+    def list_profiles(self, limit: int = 500) -> List[Dict[str, Any]]:
+        """Return detached copies of locally stored mentor profiles, clamped to 1..1000."""
+        clamped = max(1, min(int(limit), 1000))
+        return deepcopy(list(self._profiles.values())[:clamped])
 
     def upsert_profile(self, profile_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Replace a validated local profile, preserving its existing owner UID."""
+        """Replace a validated local profile, preserving its existing owner UID and uniqueness."""
         stored = _profile(profile_id, payload)
         previous = self._profiles.get(profile_id)
         if previous and previous.get("auth_uid") and previous["auth_uid"] != stored.get("auth_uid", previous["auth_uid"]):
             raise RepositoryError("mentor auth_uid cannot change")
         if previous and previous.get("auth_uid") and "auth_uid" not in stored:
             stored["auth_uid"] = previous["auth_uid"]
+        if stored.get("auth_uid"):
+            for other_id, other_profile in self._profiles.items():
+                if other_id != profile_id and other_profile.get("auth_uid") == stored["auth_uid"]:
+                    raise RepositoryError("mentor auth_uid already assigned")
         self._profiles[profile_id] = stored
         return deepcopy(stored)
 
     def delete_profile(self, profile_id: str) -> bool:
         """Remove a local mentor and report whether it existed; do not cascade."""
+        _document_id(profile_id, "profile_id")
         return self._profiles.pop(profile_id, None) is not None
 
     def get_profile(self, profile_id: str) -> Optional[Dict[str, Any]]:
@@ -250,8 +257,7 @@ class InMemoryRepository(Repository):
         """Atomically reserve a unique ID and append a copied audit; reject duplicates."""
         stored = deepcopy(payload)
         transaction_id = stored.get("transaction_id")
-        if not isinstance(transaction_id, str) or not transaction_id or "/" in transaction_id:
-            raise RepositoryError("valid transaction_id is required")
+        _document_id(transaction_id, "transaction_id")
         with self._transaction_lock:
             if transaction_id in self._transaction_ids:
                 raise RepositoryError("transaction_id already exists")
@@ -277,13 +283,15 @@ class InMemoryRepository(Repository):
         return None
 
     def append_feedback(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Append copied quote-outcome feedback."""
+        """Append copied quote-outcome feedback; reject duplicate feedback IDs."""
         stored = deepcopy(payload)
         feedback_id = stored.get("feedback_id")
-        if not isinstance(feedback_id, str) or not feedback_id or "/" in feedback_id:
-            raise RepositoryError("valid feedback_id is required")
+        _document_id(feedback_id, "feedback_id")
         with self._feedback_lock:
+            if feedback_id in self._feedback_ids:
+                raise RepositoryError("feedback_id already exists")
             self._feedback.append(stored)
+            self._feedback_ids.add(feedback_id)
         return deepcopy(stored)
 
     def list_feedback(self, limit: int = 100) -> List[Dict[str, Any]]:
@@ -296,6 +304,16 @@ class InMemoryRepository(Repository):
         return "memory"
 
 
+def _is_already_exists(exc: Exception) -> bool:
+    try:
+        from google.api_core.exceptions import AlreadyExists
+        if isinstance(exc, AlreadyExists):
+            return True
+    except ImportError:
+        pass
+    return type(exc).__name__ == "AlreadyExists"
+
+
 class FirestoreRepository(Repository):
     """Lazy Firebase Admin Firestore adapter.
 
@@ -306,8 +324,8 @@ class FirestoreRepository(Repository):
     An injected client supports offline tests; otherwise initialization selects
     the configured database. Backend exceptions propagate from operations.
     ``last_latency_ms`` describes only the last timed call, not aggregate metrics.
-    Ownership read-then-write checks are not atomic Firestore transactions;
-    trusted writers and IAM remain necessary.
+    Profile/listing ownership writes and profile deletes execute inside Firestore
+    transactions to prevent read-then-write races.
     """
 
     def __init__(self, client: Optional[Any] = None, *, database_id: Optional[str] = None) -> None:
@@ -337,27 +355,63 @@ class FirestoreRepository(Repository):
         finally:
             self.last_latency_ms = (time.perf_counter() - started) * 1000.0
 
-    def list_profiles(self) -> List[Dict[str, Any]]:
-        """Stream root ``mentors`` for trusted administration, without pagination."""
-        return self._timed(lambda: [{"profile_id": doc.id, **(doc.to_dict() or {})} for doc in self._client.collection("mentors").stream()])
+    def _run_transaction(self, callback: Any) -> Any:
+        transaction = self._client.transaction()
+        try:
+            from firebase_admin import firestore
+            from google.cloud.firestore_v1.transaction import Transaction
+            if isinstance(transaction, Transaction):
+                return firestore.transactional(callback)(transaction)
+        except ImportError:
+            pass
+        return callback(transaction)
+
+    def list_profiles(self, limit: int = 500) -> List[Dict[str, Any]]:
+        """Stream root ``mentors`` for trusted administration, clamped to 1..1000."""
+        clamped = max(1, min(int(limit), 1000))
+        query = self._client.collection("mentors").limit(clamped)
+        return self._timed(lambda: [{"profile_id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()])
 
     def upsert_profile(self, profile_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Merge a validated mentor after checking/preserving its stored owner UID."""
+        """Atomically replace a validated mentor after checking owner UID immutability and uniqueness."""
         stored = _profile(profile_id, payload)
         document = self._client.collection("mentors").document(profile_id)
-        previous = self._timed(lambda: document.get())
-        existing = previous.to_dict() if previous.exists else None
-        if existing and existing.get("auth_uid") and existing["auth_uid"] != stored.get("auth_uid", existing["auth_uid"]):
-            raise RepositoryError("mentor auth_uid cannot change")
-        if existing and existing.get("auth_uid") and "auth_uid" not in stored:
-            stored["auth_uid"] = existing["auth_uid"]
-        self._timed(lambda: document.set(stored, merge=True))
-        return deepcopy(stored)
+
+        def _write(transaction: Any) -> Dict[str, Any]:
+            previous = document.get(transaction=transaction)
+            existing = (previous.to_dict() or {}) if previous.exists else None
+            if existing and existing.get("auth_uid") and existing["auth_uid"] != stored.get("auth_uid", existing["auth_uid"]):
+                raise RepositoryError("mentor auth_uid cannot change")
+            if existing and existing.get("auth_uid") and "auth_uid" not in stored:
+                stored["auth_uid"] = existing["auth_uid"]
+            if stored.get("auth_uid"):
+                owners = list(
+                    self._client.collection("mentors")
+                    .where("auth_uid", "==", stored["auth_uid"])
+                    .limit(2)
+                    .stream(transaction=transaction)
+                )
+                for owner in owners:
+                    if owner.id != profile_id:
+                        raise RepositoryError("mentor auth_uid already assigned")
+            transaction.set(document, stored)
+            return deepcopy(stored)
+
+        return self._timed(lambda: self._run_transaction(_write))
 
     def delete_profile(self, profile_id: str) -> bool:
-        """Delete a mentor without cascading; return True even if it was absent."""
-        self._timed(lambda: self._client.collection("mentors").document(profile_id).delete())
-        return True
+        """Atomically delete a mentor without cascading; return whether it existed."""
+        _document_id(profile_id, "profile_id")
+        document = self._client.collection("mentors").document(profile_id)
+
+        def _delete(transaction: Any) -> bool:
+            snapshot = document.get(transaction=transaction)
+            if not snapshot.exists:
+                return False
+            transaction.delete(document)
+            return True
+
+        return self._timed(lambda: self._run_transaction(_delete))
 
     def get_profile(self, profile_id: str) -> Optional[Dict[str, Any]]:
         """Read one mentor by document ID without UID ownership restriction."""
@@ -375,7 +429,7 @@ class FirestoreRepository(Repository):
         snapshot = self._timed(lambda: self._client.collection("mentors").document(mentor_id).get())
         if not snapshot.exists:
             return None
-        profile = snapshot.to_dict()
+        profile = snapshot.to_dict() or {}
         if profile.get("auth_uid") != verified_uid:
             raise RepositoryError("mentor authorization required")
         return {**deepcopy(profile), "profile_id": mentor_id}
@@ -401,17 +455,22 @@ class FirestoreRepository(Repository):
         return _listing(listing_id, snapshot.to_dict())
 
     def upsert_listing(self, listing_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Replace a root listing after mentor existence and stable-ownership checks."""
+        """Atomically replace a root listing after mentor existence and stable-ownership checks."""
         stored = _listing(listing_id, payload)
-        mentor = self._timed(lambda: self._client.collection("mentors").document(stored["mentor_id"]).get())
-        if not mentor.exists:
-            raise RepositoryError("listing mentor does not exist")
+        mentor_doc = self._client.collection("mentors").document(stored["mentor_id"])
         document = self._client.collection("service_listings").document(listing_id)
-        previous = self._timed(lambda: document.get())
-        if previous.exists and previous.to_dict().get("mentor_id") != stored["mentor_id"]:
-            raise RepositoryError("listing mentor_id cannot change")
-        self._timed(lambda: document.set(stored))
-        return deepcopy(stored)
+
+        def _write(transaction: Any) -> Dict[str, Any]:
+            mentor = mentor_doc.get(transaction=transaction)
+            if not mentor.exists:
+                raise RepositoryError("listing mentor does not exist")
+            previous = document.get(transaction=transaction)
+            if previous.exists and (previous.to_dict() or {}).get("mentor_id") != stored["mentor_id"]:
+                raise RepositoryError("listing mentor_id cannot change")
+            transaction.set(document, stored)
+            return deepcopy(stored)
+
+        return self._timed(lambda: self._run_transaction(_write))
 
     def list_listings_for_mentor(self, mentor_id: str) -> List[Dict[str, Any]]:
         """List root service listings belonging to a mentor."""
@@ -425,28 +484,43 @@ class FirestoreRepository(Repository):
         return self._timed(_fetch)
 
     def list_transactions(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Read up to the clamped audit limit; no chronological ordering is requested."""
-        query = self._client.collection("historical_transactions").limit(max(1, min(int(limit), 1000)))
-        return self._timed(lambda: [{"transaction_id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()])
+        """Read the latest clamped audits ordered chronologically."""
+        clamped = max(1, min(int(limit), 1000))
+        query = (
+            self._client.collection("historical_transactions")
+            .order_by("executed_at", direction="DESCENDING")
+            .limit(clamped)
+        )
+        return self._timed(
+            lambda: list(reversed([{"transaction_id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()]))
+        )
 
     def append_transaction(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Use Firestore create-only semantics; duplicate IDs/backend errors propagate."""
+        """Use Firestore create-only semantics; duplicate IDs raise RepositoryError."""
         transaction_id = payload.get("transaction_id")
-        if not isinstance(transaction_id, str) or not transaction_id or "/" in transaction_id:
-            raise RepositoryError("valid transaction_id is required")
+        _document_id(transaction_id, "transaction_id")
         # create(), unlike set(), cannot overwrite an earlier audit on retry.
-        self._timed(lambda: self._client.collection("historical_transactions").document(transaction_id).create(payload))
+        try:
+            self._timed(lambda: self._client.collection("historical_transactions").document(transaction_id).create(payload))
+        except Exception as exc:
+            if _is_already_exists(exc):
+                raise RepositoryError("transaction_id already exists") from exc
+            raise
         return deepcopy(payload)
 
     def list_transactions_for_uid(self, verified_uid: str, limit: int = 50) -> List[Dict[str, Any]]:
-        """Read quote audits owned by ``verified_uid``."""
+        """Read the latest quote audits owned by ``verified_uid`` ordered chronologically."""
         _document_id(verified_uid, "verified_uid", 128)
+        clamped = max(1, min(int(limit), 200))
         query = (
             self._client.collection("historical_transactions")
             .where("auth_uid", "==", verified_uid)
-            .limit(max(1, min(int(limit), 200)))
+            .order_by("executed_at", direction="DESCENDING")
+            .limit(clamped)
         )
-        return self._timed(lambda: [{"transaction_id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()])
+        return self._timed(
+            lambda: list(reversed([{"transaction_id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()]))
+        )
 
     def get_transaction(self, transaction_id: str) -> Optional[Dict[str, Any]]:
         """Read one quote audit by transaction_id, or None if missing."""
@@ -457,17 +531,28 @@ class FirestoreRepository(Repository):
         return {"transaction_id": snapshot.id, **(snapshot.to_dict() or {})}
 
     def append_feedback(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Persist quote-outcome feedback into ``quote_feedback``."""
+        """Persist quote-outcome feedback into ``quote_feedback``; duplicates raise RepositoryError."""
         feedback_id = payload.get("feedback_id")
-        if not isinstance(feedback_id, str) or not feedback_id or "/" in feedback_id:
-            raise RepositoryError("valid feedback_id is required")
-        self._timed(lambda: self._client.collection("quote_feedback").document(feedback_id).create(payload))
+        _document_id(feedback_id, "feedback_id")
+        try:
+            self._timed(lambda: self._client.collection("quote_feedback").document(feedback_id).create(payload))
+        except Exception as exc:
+            if _is_already_exists(exc):
+                raise RepositoryError("feedback_id already exists") from exc
+            raise
         return deepcopy(payload)
 
     def list_feedback(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Read up to the clamped feedback limit."""
-        query = self._client.collection("quote_feedback").limit(max(1, min(int(limit), 1000)))
-        return self._timed(lambda: [{"feedback_id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()])
+        """Read the latest clamped feedback records ordered chronologically."""
+        clamped = max(1, min(int(limit), 1000))
+        query = (
+            self._client.collection("quote_feedback")
+            .order_by("submitted_at", direction="DESCENDING")
+            .limit(clamped)
+        )
+        return self._timed(
+            lambda: list(reversed([{"feedback_id": doc.id, **(doc.to_dict() or {})} for doc in query.stream()]))
+        )
 
     def health(self) -> str:
         """Report ``firestore``; use probe_readiness for a live connectivity check."""

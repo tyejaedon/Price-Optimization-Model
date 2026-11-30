@@ -1,0 +1,19 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "historical_transactions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "auth_uid",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "executed_at",
+          "order": "DESCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

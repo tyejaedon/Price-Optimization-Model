@@ -208,6 +208,91 @@ class TrainingListingPeerTests(unittest.TestCase):
                     self.assertEqual(comparable["verifiedRate"], stored["verified_rate"])
                     self.assertEqual(comparable["jobTitle"], stored["title"])
 
+    def test_repository_parity_transactions_ordering_and_validation(self):
+        for repository in (InMemoryRepository(), FirestoreRepository(client=FakeFirestoreClient())):
+            with self.subTest(adapter=type(repository).__name__):
+                # Full-replace semantics: clearing an optional field removes it
+                repository.upsert_profile("mentor-1", {
+                    **MENTOR,
+                    "raw_description": "Experienced Python backend architect and team mentor.",
+                    "cost_of_living_index": 55.0,
+                })
+                self.assertIn("raw_description", repository.get_profile("mentor-1"))
+                repository.upsert_profile("mentor-1", MENTOR)
+                updated = repository.get_profile("mentor-1")
+                self.assertNotIn("raw_description", updated)
+                self.assertNotIn("cost_of_living_index", updated)
+                self.assertEqual(updated["auth_uid"], MENTOR["auth_uid"])
+
+                # Unique auth_uid across distinct profile IDs
+                with self.assertRaisesRegex(RepositoryError, "auth_uid already assigned"):
+                    repository.upsert_profile("mentor-2", MENTOR)
+
+                # Bounded list_profiles
+                repository.upsert_profile("mentor-2", {**MENTOR, "auth_uid": "uid-2"})
+                self.assertEqual(len(repository.list_profiles(limit=1)), 1)
+                self.assertEqual(len(repository.list_profiles(limit=10)), 2)
+
+                # delete_profile validates ID and returns accurate existence bool
+                for bad_id in ("", " ", ".", "..", "nested/id"):
+                    with self.assertRaises(RepositoryError):
+                        repository.delete_profile(bad_id)
+                self.assertFalse(repository.delete_profile("nonexistent-mentor"))
+                self.assertTrue(repository.delete_profile("mentor-2"))
+                self.assertFalse(repository.delete_profile("mentor-2"))
+
+                # Strict ID validation and duplicate rejection for transactions & feedback
+                for bad_id in ("", " ", ".", "..", "bad/id"):
+                    with self.assertRaises(RepositoryError):
+                        repository.append_transaction({"transaction_id": bad_id})
+                    with self.assertRaises(RepositoryError):
+                        repository.append_feedback({"feedback_id": bad_id})
+
+                # Chronological latest-N ordering regardless of UUID/lexicographical document IDs
+                repository.append_transaction({
+                    "transaction_id": "z-oldest", "auth_uid": "firebase-owner",
+                    "executed_at": "2026-01-01T00:00:00+00:00",
+                })
+                repository.append_transaction({
+                    "transaction_id": "a-middle", "auth_uid": "firebase-owner",
+                    "executed_at": "2026-01-02T00:00:00+00:00",
+                })
+                repository.append_transaction({
+                    "transaction_id": "m-newest", "auth_uid": "firebase-owner",
+                    "executed_at": "2026-01-03T00:00:00+00:00",
+                })
+                with self.assertRaises(RepositoryError):
+                    repository.append_transaction({
+                        "transaction_id": "m-newest", "auth_uid": "firebase-owner",
+                        "executed_at": "2026-01-03T00:00:00+00:00",
+                    })
+                self.assertEqual(
+                    [tx["transaction_id"] for tx in repository.list_transactions(limit=2)],
+                    ["a-middle", "m-newest"],
+                )
+                self.assertEqual(
+                    [tx["transaction_id"] for tx in repository.list_transactions_for_uid("firebase-owner", limit=2)],
+                    ["a-middle", "m-newest"],
+                )
+
+                repository.append_feedback({
+                    "feedback_id": "z-fb-1", "submitted_at": "2026-01-01T00:00:00+00:00",
+                })
+                repository.append_feedback({
+                    "feedback_id": "a-fb-2", "submitted_at": "2026-01-02T00:00:00+00:00",
+                })
+                repository.append_feedback({
+                    "feedback_id": "m-fb-3", "submitted_at": "2026-01-03T00:00:00+00:00",
+                })
+                with self.assertRaises(RepositoryError):
+                    repository.append_feedback({
+                        "feedback_id": "m-fb-3", "submitted_at": "2026-01-03T00:00:00+00:00",
+                    })
+                self.assertEqual(
+                    [fb["feedback_id"] for fb in repository.list_feedback(limit=2)],
+                    ["a-fb-2", "m-fb-3"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

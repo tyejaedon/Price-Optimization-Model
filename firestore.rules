@@ -1,0 +1,36 @@
+rules_version = '2';
+
+// =============================================================================
+// Cloud Firestore Security Rules — Strict Default-Deny (Backend-Only Access)
+// =============================================================================
+//
+// Architecture & Access Model:
+//   All mobile, web, and admin clients authenticate with Firebase Auth and
+//   send Bearer ID tokens to the trusted Python FastAPI backend. No client SDK
+//   reads or writes Cloud Firestore directly.
+//
+//   All persistence is mediated exclusively by the FastAPI backend using the
+//   Firebase Admin SDK, which authenticates with privileged service-account
+//   credentials and bypasses Firestore Security Rules by design.
+//
+//   Accordingly, direct client access is intentionally disabled across all
+//   collections and subcollections. If direct client SDK access is ever
+//   introduced in the future, replace the catch-all deny below with explicit
+//   per-collection authentication, ownership, RBAC, and schema validation rules.
+//
+// Assumed Data Model (Managed Exclusively by FastAPI Backend):
+//   - mentors/{profile_id}                  Mentor profiles (queried by auth_uid)
+//   - service_listings/{listing_id}         Mentor service listings (keyed by mentor_id)
+//   - historical_transactions/{tx_id}       Executed pricing transactions (indexed by auth_uid, executed_at)
+//   - quote_feedback/{feedback_id}          Client/mentor quote feedback records
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Deny all direct client read and write operations across every document
+    // and subcollection. Backend services use the Firebase Admin SDK.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
