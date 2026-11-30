@@ -78,11 +78,12 @@ class PricingAccessibilityTest {
 
     @Test
     fun pricingShellRendersAtDoubleSystemFontScale() {
+        val viewModel = PricingViewModel(FakePricingRepository(simulatedLatencyMs = 0))
         composeRule.setContent {
             val density = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(density.density, fontScale = 2f)) {
                 PricingTheme {
-                    PricingScreen(viewModel = PricingViewModel(FakePricingRepository(simulatedLatencyMs = 0)))
+                    PricingScreen(viewModel = viewModel)
                 }
             }
         }
@@ -93,9 +94,10 @@ class PricingAccessibilityTest {
 
     @Test
     fun primaryActionMeetsMinimumTouchTarget() {
+        val viewModel = PricingViewModel(FakePricingRepository(simulatedLatencyMs = 0))
         composeRule.setContent {
             PricingTheme {
-                PricingScreen(viewModel = PricingViewModel(FakePricingRepository(simulatedLatencyMs = 0)))
+                PricingScreen(viewModel = viewModel)
             }
         }
 
