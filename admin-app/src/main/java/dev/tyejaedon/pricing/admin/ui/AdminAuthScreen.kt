@@ -29,6 +29,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.tyejaedon.pricing.admin.BuildConfig
 import dev.tyejaedon.pricing.admin.viewmodel.AdminSessionState
 import dev.tyejaedon.pricing.admin.viewmodel.AdminViewModel
 import dev.tyejaedon.pricing.designsystem.GlassCard
@@ -76,6 +77,15 @@ fun AdminAuthScreenContent(
                 text = "Enter your X-Admin-Token to manage model tuning, retraining, drift, and profiles.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = glass.textSecondary,
+            )
+            GlassStatusBadge(
+                text =
+                    if (BuildConfig.USE_LIVE_BACKEND) {
+                        "Live Backend: ${BuildConfig.PRICING_API_BASE_URL}"
+                    } else {
+                        "Offline Demo Mode (FakeAdminRepository)"
+                    },
+                tint = if (BuildConfig.USE_LIVE_BACKEND) glass.successTint else glass.infoTint,
             )
 
             Spacer(modifier = Modifier.height(OneUiSpacing.Small))

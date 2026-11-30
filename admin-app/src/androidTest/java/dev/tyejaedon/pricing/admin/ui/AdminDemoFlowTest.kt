@@ -5,6 +5,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import dev.tyejaedon.pricing.admin.data.repository.FakeAdminRepository
 import dev.tyejaedon.pricing.admin.viewmodel.AdminViewModel
@@ -31,8 +32,8 @@ class AdminDemoFlowTest {
 
         // 2. MLOps: Save tuning & trigger retrain
         composeRule.onNodeWithText("MLOps").performClick()
-        composeRule.onNodeWithText("Save Tuning").performClick()
-        composeRule.onNodeWithText("Trigger Retrain").performClick()
+        composeRule.onNodeWithText("Save Tuning").performScrollTo().performClick()
+        composeRule.onNodeWithText("Trigger Retrain").performScrollTo().performClick()
         composeRule.onNodeWithText("Start Retrain").performClick()
 
         // 3. Drift & Feedback
