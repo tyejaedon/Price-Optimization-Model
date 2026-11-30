@@ -66,26 +66,39 @@ class AdminViewModel(
             val profilesDef = async { repository.listProfiles() }
             val historyDef = async { repository.listHistory() }
 
-            val health = (healthDef.await() as? AdminOutcome.Success)?.value
+            val healthOutcome = healthDef.await()
             val metricsOutcome = metricsDef.await()
-            val artifacts = (artifactsDef.await() as? AdminOutcome.Success)?.value
-            val drift = (driftDef.await() as? AdminOutcome.Success)?.value
-            val feedback = (feedbackDef.await() as? AdminOutcome.Success)?.value.orEmpty()
-            val profiles = (profilesDef.await() as? AdminOutcome.Success)?.value.orEmpty()
-            val history = (historyDef.await() as? AdminOutcome.Success)?.value.orEmpty()
+            val artifactsOutcome = artifactsDef.await()
+            val driftOutcome = driftDef.await()
+            val feedbackOutcome = feedbackDef.await()
+            val profilesOutcome = profilesDef.await()
+            val historyOutcome = historyDef.await()
 
-            val firstError = (metricsOutcome as? AdminOutcome.Failure)?.error?.message
+            val firstError =
+                listOf(
+                    metricsOutcome,
+                    healthOutcome,
+                    artifactsOutcome,
+                    driftOutcome,
+                    feedbackOutcome,
+                    profilesOutcome,
+                    historyOutcome,
+                ).filterIsInstance<AdminOutcome.Failure>()
+                    .firstOrNull()
+                    ?.error
+                    ?.message
+
             _dashboardState.update { current ->
                 current.copy(
                     isLoading = false,
-                    health = health,
+                    health = (healthOutcome as? AdminOutcome.Success)?.value ?: current.health,
                     metrics = (metricsOutcome as? AdminOutcome.Success)?.value ?: current.metrics,
                     tuning = (metricsOutcome as? AdminOutcome.Success)?.value?.tuning ?: current.tuning,
-                    artifacts = artifacts,
-                    drift = drift,
-                    feedback = feedback,
-                    profiles = profiles,
-                    history = history,
+                    artifacts = (artifactsOutcome as? AdminOutcome.Success)?.value ?: current.artifacts,
+                    drift = (driftOutcome as? AdminOutcome.Success)?.value ?: current.drift,
+                    feedback = (feedbackOutcome as? AdminOutcome.Success)?.value ?: current.feedback,
+                    profiles = (profilesOutcome as? AdminOutcome.Success)?.value ?: current.profiles,
+                    history = (historyOutcome as? AdminOutcome.Success)?.value ?: current.history,
                     errorMessage = firstError,
                 )
             }
@@ -110,14 +123,36 @@ class AdminViewModel(
         _dashboardState.update { it.copy(isLoading = true, statusMessage = null, errorMessage = null) }
         viewModelScope.launch {
             when (val outcome = repository.triggerRetrain()) {
-                is AdminOutcome.Success ->
+                is AdminOutcome.Success -> {
+                    val result = outcome.value
+                    val isErrorStatus =
+                        result.error != null ||
+                            result.status.equals("failed", ignoreCase = true) ||
+                            result.status.equals("busy", ignoreCase = true)
                     _dashboardState.update {
                         it.copy(
                             isLoading = false,
-                            retrainStatus = outcome.value,
-                            statusMessage = "Retrain job ${outcome.value.jobId}: ${outcome.value.status}",
+                            retrainStatus = result,
+                            statusMessage =
+                                if (isErrorStatus) {
+                                    null
+                                } else {
+                                    "Retrain job ${result.jobId}: ${result.status}"
+                                },
+                            errorMessage =
+                                if (isErrorStatus) {
+                                    result.error ?: "Retrain job ${result.status}."
+                                } else {
+                                    null
+                                },
                         )
                     }
+                    if (result.status.equals("succeeded", ignoreCase = true) ||
+                        result.status.equals("completed", ignoreCase = true)
+                    ) {
+                        refreshAll()
+                    }
+                }
                 is AdminOutcome.Failure ->
                     _dashboardState.update { it.copy(isLoading = false, errorMessage = outcome.error.message) }
             }
@@ -125,16 +160,27 @@ class AdminViewModel(
     }
 
     fun pollRetrainStatus() {
-        val jobId = _dashboardState.value.retrainStatus?.jobId ?: return
+        val jobId =
+            _dashboardState.value.retrainStatus
+                ?.jobId
+                ?.takeIf { it.isNotBlank() } ?: return
         viewModelScope.launch {
             when (val outcome = repository.fetchRetrainStatus(jobId)) {
-                is AdminOutcome.Success ->
+                is AdminOutcome.Success -> {
+                    val status = outcome.value.status
                     _dashboardState.update {
                         it.copy(
                             retrainStatus = outcome.value,
-                            statusMessage = "Job ${outcome.value.jobId}: ${outcome.value.status}",
+                            statusMessage = "Job ${outcome.value.jobId}: $status",
+                            errorMessage = outcome.value.error,
                         )
                     }
+                    if (status.equals("succeeded", ignoreCase = true) ||
+                        status.equals("completed", ignoreCase = true)
+                    ) {
+                        refreshAll()
+                    }
+                }
                 is AdminOutcome.Failure ->
                     _dashboardState.update { it.copy(errorMessage = outcome.error.message) }
             }
@@ -147,6 +193,30 @@ class AdminViewModel(
             when (val outcome = repository.seedPlatformMentors()) {
                 is AdminOutcome.Success -> {
                     _dashboardState.update { it.copy(isLoading = false, statusMessage = "Platform mentors seeded.") }
+                    refreshAll()
+                }
+                is AdminOutcome.Failure ->
+                    _dashboardState.update { it.copy(isLoading = false, errorMessage = outcome.error.message) }
+            }
+        }
+    }
+
+    fun deleteProfile(profileId: String) {
+        _dashboardState.update { it.copy(isLoading = true, statusMessage = null, errorMessage = null) }
+        viewModelScope.launch {
+            when (val outcome = repository.deleteProfile(profileId)) {
+                is AdminOutcome.Success -> {
+                    _dashboardState.update {
+                        it.copy(
+                            isLoading = false,
+                            statusMessage =
+                                if (outcome.value) {
+                                    "Deleted profile $profileId."
+                                } else {
+                                    "Profile $profileId was not found."
+                                },
+                        )
+                    }
                     refreshAll()
                 }
                 is AdminOutcome.Failure ->

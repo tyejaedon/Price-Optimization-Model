@@ -71,4 +71,22 @@ class AdminViewModelTest {
                     ?.status,
             ).isEqualTo("succeeded")
         }
+
+    @Test
+    fun `deleteProfile removes profile and refreshes list`() =
+        runTest(dispatcher) {
+            val viewModel = AdminViewModel(FakeAdminRepository(simulatedLatencyMs = 0))
+            viewModel.unlock("admin-secret")
+            dispatcher.scheduler.advanceUntilIdle()
+            assertThat(viewModel.dashboardState.value.profiles).hasSize(2)
+
+            viewModel.deleteProfile("mentor-001")
+            dispatcher.scheduler.advanceUntilIdle()
+
+            assertThat(
+                viewModel.dashboardState.value.profiles
+                    .map { it.profileId },
+            ).containsExactly("mentor-002")
+            assertThat(viewModel.dashboardState.value.statusMessage).contains("mentor-001")
+        }
 }
